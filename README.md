@@ -38,7 +38,6 @@ Para publicar una versión nueva: `git tag v0.6 && git push origin v0.6` (GitHub
 
 ## Créditos
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp), [youtubedl-android](https://github.com/yausername/youtubedl-android) (GPL-3.0) y FFmpeg.
-- Código escrito con ayuda de [Claude](https://claude.ai) (Anthropic).
 
 ## Aviso legal
 Úsalo solo con contenido que tengas derecho a descargar. Sin garantías.
