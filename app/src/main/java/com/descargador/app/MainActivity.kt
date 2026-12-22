@@ -47,7 +47,7 @@ class MainActivity : Activity() {
         false to listOf("mp4", "mkv", "webm"),
         true to listOf("mp3", "m4a", "opus", "flac", "wav"))
     private val calidades = linkedMapOf(
-        "Mejor disponible" to 0, "1080p" to 1080, "720p" to 720, "480p" to 480, "360p" to 360)
+        "Máxima (puede pesar mucho)" to 0, "1080p" to 1080, "720p" to 720, "480p" to 480, "360p" to 360)
 
     // --- apariencia
     private lateinit var p: Temas.Paleta
@@ -216,8 +216,12 @@ class MainActivity : Activity() {
             }
         }
 
-    private fun rellenar(sp: Spinner, items: List<String>, resetear: Boolean = false) {
-        val sel = if (resetear) 0 else sp.selectedItemPosition.coerceIn(0, items.size - 1)
+    private fun rellenar(sp: Spinner, items: List<String>, resetear: Boolean = false, inicial: Int = 0) {
+        val sel = when {
+            resetear -> 0
+            sp.adapter == null -> inicial      // primera vez: valor por defecto
+            else -> sp.selectedItemPosition.coerceIn(0, items.size - 1)
+        }
         sp.adapter = adaptador(items)
         sp.setSelection(sel)
     }
@@ -408,7 +412,7 @@ class MainActivity : Activity() {
         tarjetaOpc.addView(grupo, margen())
 
         fmt = Spinner(this).reg { rellenar(this, formatos[rAudio.isChecked]!!) }
-        cal = Spinner(this).reg { rellenar(this, calidades.keys.toList()) }
+        cal = Spinner(this).reg { rellenar(this, calidades.keys.toList(), inicial = 1) }   // 1080p por defecto
         tarjetaOpc.addView(fmt, margen(top = dp(4)))
         tarjetaOpc.addView(cal, margen(top = dp(4)))
         grupo.setOnCheckedChangeListener { _, _ -> cambiarModo() }

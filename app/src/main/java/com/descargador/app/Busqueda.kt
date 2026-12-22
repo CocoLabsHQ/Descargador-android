@@ -43,7 +43,7 @@ object Busqueda {
     /** Busca con yt-dlp (sin descargar nada) y devuelve los resultados. Lanza excepción si falla. */
     fun buscar(f: Fuente, texto: String, cantidad: Int = 15): List<Hallazgo> {
         Motor.esperarInicio()?.let { throw RuntimeException("No se pudo iniciar yt-dlp: $it") }
-        if (Motor.actualizando()) Motor.esperarActualizacion(45_000)
+        if (Motor.actualizando()) Motor.esperarActualizacion(15_000)
 
         val req = YoutubeDLRequest(consulta(f, texto, cantidad)).apply {
             addOption("--flat-playlist")

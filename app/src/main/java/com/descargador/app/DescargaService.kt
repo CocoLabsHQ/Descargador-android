@@ -37,7 +37,9 @@ class DescargaService : Service() {
         private const val X_ALTURA = "altura"
         private const val X_LISTA = "lista"
         private val ITEM = Regex("Downloading item (\\d+) of (\\d+)")
-        private val DESTINO = Regex("\\[(?:download|ExtractAudio)] Destination: (.+)$")
+        private val FORMATOS = Regex("Downloading \\d+ format\\(s\\): (\\S+)")
+        private val DESTINO = Regex("\\[download] Destination: (.+)$")
+        private val OBTENIENDO = Regex("^\\[(?!download)[\\w:]+] ")
 
         fun iniciar(ctx: Context, link: String, audio: Boolean, formato: String, altura: Int, lista: Boolean) {
             val i = Intent(ctx, DescargaService::class.java)
@@ -53,6 +55,9 @@ class DescargaService : Service() {
     private var nombre = ""
     private var itemActual = 1
     private var itemTotal = 1
+    private var streams = 1          // cuántas partes baja el video actual (video+audio = 2)
+    private var streamActual = 0
+    private var tPrimerDestino = 0L  // cuándo empezó a bajar de verdad (termina la fase "obteniendo datos")
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -134,12 +139,12 @@ class DescargaService : Service() {
         return b.build()
     }
 
-    /** Actualiza la pantalla (si está abierta) y la notificación (como mucho cada 0,8 s). */
+    /** Actualiza la pantalla (si está abierta) y la notificación, como mucho cada 0,5 s. */
     private fun refrescar(forzar: Boolean = false) {
-        DescargaEstado.avisar()
         val ahora = SystemClock.elapsedRealtime()
-        if (!forzar && ahora - ultimoAviso < 800) return
+        if (!forzar && ahora - ultimoAviso < 500) return
         ultimoAviso = ahora
+        DescargaEstado.avisar()
         try {
             getSystemService(NotificationManager::class.java).notify(ID_PROGRESO,
                 notificacion(DescargaEstado.estado, DescargaEstado.progreso, DescargaEstado.indeterminado))
@@ -152,24 +157,53 @@ class DescargaService : Service() {
         refrescar(forzar = true)
     }
 
-    private fun alProgreso(prog: Float, eta: Long, linea: String, lista: Boolean) {
+    /**
+     * Lee cada línea que escribe yt-dlp para mostrar en qué paso va:
+     * obteniendo datos, bajando video, bajando audio, uniendo, convirtiendo...
+     */
+    private fun alProgreso(prog: Float, eta: Long, linea: String, lista: Boolean, audio: Boolean) {
         ITEM.find(linea)?.let {
             itemActual = it.groupValues[1].toIntOrNull() ?: itemActual
             itemTotal = (it.groupValues[2].toIntOrNull() ?: itemTotal).coerceAtLeast(1)
-            DescargaEstado.estado = "Video $itemActual de $itemTotal"
-            DescargaEstado.indeterminado = false
-            refrescar(forzar = true)
         }
-        DESTINO.find(linea)?.let { nombre = limpiarNombre(it.groupValues[1]) }
-        if (prog < 0f) return
-        val pct = if (lista) (((itemActual - 1) + prog / 100f) / itemTotal * 100f).toInt() else prog.toInt()
-        DescargaEstado.progreso = pct.coerceIn(0, 100)
+        FORMATOS.find(linea)?.let {
+            streams = it.groupValues[1].split('+').size.coerceAtLeast(1)
+            streamActual = 0
+        }
+        DESTINO.find(linea)?.let {
+            nombre = limpiarNombre(it.groupValues[1])
+            streamActual++
+            if (tPrimerDestino == 0L) tPrimerDestino = SystemClock.elapsedRealtime()
+        }
+
+        if (prog < 0f) {
+            val etapa: String? = when {
+                linea.contains("[Merger]") -> "Uniendo audio y video..."
+                linea.contains("[ExtractAudio]") -> "Convirtiendo el audio..."
+                linea.contains("[VideoConvertor]") || linea.contains("[VideoRemuxer]") -> "Convirtiendo el video..."
+                linea.contains("[Fixup") -> "Ajustando el archivo..."
+                streamActual == 0 && OBTENIENDO.containsMatchIn(linea) ->
+                    if (lista) "Video $itemActual de $itemTotal  -  obteniendo datos..." else "Obteniendo datos del video..."
+                else -> null
+            }
+            if (etapa != null && !(DescargaEstado.estado == etapa && DescargaEstado.indeterminado)) {
+                poner(etapa, true)
+            }
+            return
+        }
+
+        // Cuando el video y el audio vienen por separado, la barra no vuelve a 0: el video cuenta el 90 % y el audio el 10 %
+        val dosPartes = streams > 1 && !audio
+        val frac = if (dosPartes) {
+            if (streamActual <= 1) prog / 100f * 0.9f else 0.9f + prog / 100f * 0.1f
+        } else prog / 100f
+        val pct = if (lista) (((itemActual - 1) + frac) / itemTotal * 100f).toInt() else (frac * 100f).toInt()
+        DescargaEstado.progreso = pct.coerceIn(0, 99)    // el 100 % solo cuando todo terminó de verdad
         DescargaEstado.indeterminado = false
-        DescargaEstado.estado = when {
-            lista -> "Video $itemActual de $itemTotal  -  ${prog.toInt()}%"
-            eta >= 0 -> "${prog.toInt()}%  -  quedan ${eta}s"
-            else -> "${prog.toInt()}%"
-        }
+        val parte = if (dosPartes) (if (streamActual <= 1) "video" else "audio") else ""
+        val quedan = if (eta >= 0 && !lista) "  -  quedan ${eta}s" else ""
+        DescargaEstado.estado = (if (lista) "Video $itemActual de $itemTotal  -  " else "") +
+            (if (parte.isNotEmpty()) "Bajando $parte " else "") + "${prog.toInt()}%" + quedan
         refrescar()
     }
 
@@ -181,24 +215,29 @@ class DescargaService : Service() {
         return n.take(80)
     }
 
+    private fun seg(ms: Long) = "%.1fs".format(ms / 1000.0)
+
     // ------------------------------------------------------------------ trabajo
 
     private fun trabajo(link: String, audio: Boolean, f: String, h: Int, lista: Boolean) {
         val tmp = File(getExternalFilesDir(null), "tmp").apply { deleteRecursively(); mkdirs() }
+        nombre = ""; itemActual = 1; itemTotal = 1; streams = 1; streamActual = 0; tPrimerDestino = 0L
         var titulo = ""
         var texto = ""
-        var exito = false
+        val t0 = SystemClock.elapsedRealtime()
         try {
             poner("Preparando (la primera vez tarda unos segundos)...", true)
             Motor.esperarInicio()?.let { throw RuntimeException("No se pudo iniciar yt-dlp: $it") }
             if (Motor.actualizando()) {
                 poner("Actualizando el motor de descarga (solo tarda un momento)...", true)
-                Motor.esperarActualizacion(60_000)
+                Motor.esperarActualizacion(20_000)
             }
-            poner("Descargando...", true)
+            poner("Obteniendo datos del video...", true)
+            val t1 = SystemClock.elapsedRealtime()
 
             var ok = false
             var intento = 0
+            var reparado = false
             var errorFinal: String? = null
             while (!ok && !DescargaEstado.cancelado && intento < 30) {   // yt-dlp reanuda lo ya bajado
                 intento++
@@ -206,13 +245,22 @@ class DescargaService : Service() {
                     YoutubeDL.getInstance().execute(
                         request = Motor.pedido(link, audio, f, h, lista, tmp),
                         processId = Motor.PROCESO,
-                        callback = { prog, eta, linea -> alProgreso(prog, eta, linea, lista) })
+                        callback = { prog, eta, linea -> alProgreso(prog, eta, linea, lista, audio) })
                     ok = true
                 } catch (e: Exception) {
                     if (DescargaEstado.cancelado) break
                     val m = e.message ?: ""
                     DescargaEstado.agregar(Motor.resumen(m))
-                    if (!Motor.esErrorDeRed(m)) { errorFinal = Motor.resumen(m); break }
+                    if (!Motor.esErrorDeRed(m)) {
+                        // Si no es el internet, a veces es que YouTube cambió algo: se actualiza yt-dlp y se prueba una vez más
+                        if (!reparado) {
+                            reparado = true
+                            poner("Actualizando el motor de descarga y reintentando...", true)
+                            if (Motor.actualizarAhora(application, 30 * 60 * 1000L)) continue
+                        }
+                        errorFinal = Motor.resumen(m)
+                        break
+                    }
                     for (s in 8 downTo 1) {
                         if (DescargaEstado.cancelado) break
                         poner("Sin conexión. Reintentando en ${s}s (intento $intento)...", true)
@@ -220,18 +268,26 @@ class DescargaService : Service() {
                     }
                 }
             }
+            val t2 = SystemClock.elapsedRealtime()
 
             // En una lista, aunque falle algún video se guardan los que sí terminaron
-            val guardados = if (ok || (lista && !DescargaEstado.cancelado)) guardar(tmp) else 0
+            val debeGuardar = ok || (lista && !DescargaEstado.cancelado)
+            if (debeGuardar) poner("Guardando en Descargas...", true)
+            val guardados = if (debeGuardar) guardar(tmp) else 0
+            val t3 = SystemClock.elapsedRealtime()
+
             when {
                 ok -> {
-                    exito = true
                     DescargaEstado.progreso = 100
                     titulo = "Descarga terminada"
                     texto = "$guardados archivo(s) en Descargas/Descargador"
                     DescargaEstado.estado = "¡Listo! $texto"
+                    // Resumen de tiempos: sirve para ver en qué paso se demora
+                    val datos = if (!lista && tPrimerDestino >= t1) "Datos ${seg(tPrimerDestino - t1)} · " else ""
+                    val bajada = if (!lista && tPrimerDestino >= t1) seg(t2 - tPrimerDestino) else seg(t2 - t1)
+                    DescargaEstado.agregar("Tiempos: Preparación ${seg(t1 - t0)} · ${datos}Descarga y proceso $bajada · Guardado ${seg(t3 - t2)}")
                 }
-                DescargaEstado.cancelado -> DescargaEstado.estado = "Cancelado"
+                DescargaEstado.cancelado -> { DescargaEstado.estado = "Cancelado" }
                 guardados > 0 -> {
                     titulo = "Descarga terminada con errores"
                     texto = "Se guardaron $guardados archivo(s); algunos fallaron"
@@ -254,11 +310,11 @@ class DescargaService : Service() {
             titulo = "No se pudo descargar"
             texto = "Abre la app para ver el detalle"
         } finally {
-            terminar(titulo, texto, exito)
+            terminar(titulo, texto)
         }
     }
 
-    private fun terminar(titulo: String, texto: String, exito: Boolean) {
+    private fun terminar(titulo: String, texto: String) {
         DescargaEstado.indeterminado = false
         DescargaEstado.activa = false
         trabajando = false
@@ -287,6 +343,10 @@ class DescargaService : Service() {
             it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") &&
                 !it.name.endsWith(".temp") && !fragmento.containsMatchIn(it.name)
         }.toList()
+        val total = archivos.sumOf { it.length() }.coerceAtLeast(1L)
+        var copiado = 0L
+        val buf = ByteArray(1 shl 20)      // bloques de 1 MB: mucho más rápido que el estándar para archivos grandes
+
         for (f in archivos) {
             val mime = when (f.extension.lowercase()) {
                 "mp4" -> "video/mp4"; "mkv" -> "video/x-matroska"; "webm" -> "video/webm"
@@ -299,10 +359,35 @@ class DescargaService : Service() {
                 put(MediaStore.Downloads.DISPLAY_NAME, f.name)
                 put(MediaStore.Downloads.MIME_TYPE, mime)
                 put(MediaStore.Downloads.RELATIVE_PATH, carpeta)
+                put(MediaStore.Downloads.IS_PENDING, 1)     // no aparece en la galería hasta que termine de copiarse
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: continue
-            contentResolver.openOutputStream(uri)?.use { out -> f.inputStream().use { it.copyTo(out) } }
-            f.delete(); n++
+            var bien = false
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    f.inputStream().use { ins ->
+                        while (true) {
+                            val r = ins.read(buf)
+                            if (r < 0) break
+                            out.write(buf, 0, r)
+                            copiado += r
+                            DescargaEstado.progreso = (copiado * 100 / total).toInt().coerceIn(0, 99)
+                            DescargaEstado.indeterminado = false
+                            DescargaEstado.estado = "Guardando en Descargas...  ${DescargaEstado.progreso}%"
+                            refrescar()
+                        }
+                    }
+                    bien = true
+                }
+            } catch (e: Exception) {
+                DescargaEstado.agregar("No se pudo guardar ${f.name}: ${e.message}")
+            }
+            if (bien) {
+                contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                f.delete(); n++
+            } else {
+                try { contentResolver.delete(uri, null, null) } catch (e: Exception) { }
+            }
         }
         return n
     }

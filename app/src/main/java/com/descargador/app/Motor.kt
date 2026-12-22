@@ -1,6 +1,7 @@
 package com.descargador.app
 
 import android.app.Application
+import android.content.Context
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -52,14 +53,40 @@ object Motor {
             } catch (e: Exception) { initError = e.message ?: e.toString() }
         }
         initThread = t
-        // yt-dlp que trae la app se queda viejo (YouTube cambia seguido): al abrir se baja el último.
+        // yt-dlp que trae la app se queda viejo (YouTube cambia seguido): se baja el último,
+        // pero como mucho una vez cada 12 horas (antes se bajaba en cada apertura y hacía esperar).
         // Si no hay internet simplemente se sigue con el que ya está.
         updateThread = thread {
             try {
                 t.join()
-                if (initError == null) YoutubeDL.getInstance().updateYoutubeDL(app)
+                if (initError == null && pasoTiempo(app, 12 * HORA)) {
+                    YoutubeDL.getInstance().updateYoutubeDL(app)
+                    marcarActualizado(app)
+                }
             } catch (e: Exception) { /* sin internet o GitHub no responde: no pasa nada */ }
         }
+    }
+
+    private const val HORA = 60 * 60 * 1000L
+
+    private fun prefs(app: Application) = app.getSharedPreferences("motor", Context.MODE_PRIVATE)
+    private fun pasoTiempo(app: Application, ms: Long) =
+        System.currentTimeMillis() - prefs(app).getLong("ultima_act", 0L) > ms
+    private fun marcarActualizado(app: Application) =
+        prefs(app).edit().putLong("ultima_act", System.currentTimeMillis()).apply()
+
+    /**
+     * Actualiza yt-dlp ahora mismo (se usa cuando una descarga falla por un cambio de YouTube).
+     * Devuelve true si se actualizó; false si ya se había actualizado hace poco o no hubo internet.
+     */
+    fun actualizarAhora(app: Application, minMs: Long): Boolean {
+        esperarActualizacion(30_000)
+        if (!pasoTiempo(app, minMs)) return false
+        return try {
+            YoutubeDL.getInstance().updateYoutubeDL(app)
+            marcarActualizado(app)
+            true
+        } catch (e: Exception) { false }
     }
 
     /** Espera a que el motor termine de iniciar. Devuelve el error si falló, o null si todo bien. */
@@ -92,6 +119,7 @@ object Motor {
             addOption("--fragment-retries", "infinite")
             addOption("--retry-sleep", "3")
             addOption("--socket-timeout", "30")
+            addOption("-N", "4")                        // baja varios fragmentos a la vez (más rápido)
             addOption("--no-mtime")
             val nombre = if (lista)
                 "%(playlist_title|Lista).60s/%(playlist_index|0)s - %(title).80s [%(id)s].%(ext)s"
